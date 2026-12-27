@@ -1,2 +1,34 @@
 # ESP32-C3 based Nixie-Clock
-#### It's a ESP32C3 based nixie clock, which works on Soviet IN12 nixie tubes. Powers via USB-C and also have a backlight which is optional 
+## Small descrption
+#### It's a ESP32C3 based nixie clock, which works on Soviet IN12 nixie tubes. Powers via USB-C and also have a backlight which is optional. The project has 2 PCB's and schematics. The first one is main PCB whith nixie tubes, another one is for backlight.
+## About hardware
+#### To build this project you will need(clock PCB):
++ 6 IN12 nixie tubes
+___
++ ESP32C3
++ K155ИД1/SN74141
++ **74HCT595**(which supports TTL and CMOS logic)
+___
++ 13009 transistor
++ BC846 transistor
++ 6 MMBTA92 transistor
++ 6 MMBTA42 transistor
++ AO3400 mosfet
+___
++ HER106G diode
+___
++ 220 uH inductance SMD 12,3×12,3mm
+____
++ 4,7 uf 400V capacitor D6.3 pitch 2.5
++ 100uf 35V capacitor SMD D6.3
++ 10 uf capacitor SMD 0805
++ 4 100nf capacitor SMD 0805
+___
++ 19 10kohm resistor SMD 0805
++ 6 1Mohm resistor SMD 0805
++ 5 1kohm resistor SMD 0805
++ 2 100 ohm resistor SMD0805
++ 470 ohm resistor SMD 0805
++ 0 ohm resistor SMD0805(if you don't have switch)
+___
++ SMD toggle switch
