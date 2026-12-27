@@ -48,7 +48,7 @@ ___
 <img src="https://github.com/Xvertor/ESP32C3_IN12_nixie_clock/blob/3f3702422fc9f68b37886370f9630eff4a192642/withoutbacklight.jpg" alt="Описание" width="400">
 
 ## About software
-#### I'll be honest I wrote the code with AI, but it gave me a good result. To setup the clock you firtsly need to flash it, then connect to it via their own WIFI(SSID and password shown in the code example below). After you connected to it, enter in your browser their setup IP address which is 10.12.12.1 and connect it to your own Wifi. You can reach them on your Wifi network with this DNS: in12-clock.local
+#### I'll be honest I wrote the code with AI, but it gave me a good result. To setup the clock you firtsly need to flash it, then connect to it via their own WIFI(SSID and password shown in the code example below). After you connected to it, enter in your browser their setup IP address which is **10.12.12.1**, setup and connect it to your own Wifi. You can reach them on your Wifi network with IP address that you can read from serial port(you can also try **http://in12-clock.local** but on some networks it didn't work). You can also setup them(the way I reccomend) with putting your Wifi's SSID, password and time zone(example below), then read their IP address in serial port.   
 ```cpp
 const char* ssid     = "";
 const char* password = "";
