@@ -41,7 +41,7 @@ ___
 + 6 4pin female headers
 ___
 ### Assembly guide:
-#### Solder all the SMD parts first, then THT parts, at this point I recommend to check the 180V step-up convertoer, and adjust the voltage with R6. After this solder the backlight pcbs(follow the orientation left-right), at the end solder the nixie tubes. When you finished it you can flash it via USB-C(and also power it).
+#### Solder all the SMD parts first, then THT parts, at this point I recommend to check the 180V step-up convertor, and adjust the voltage with R6. After this solder the backlight pcbs(follow the orientation left-right), at the end solder the nixie tubes. When you finished it you can flash it via USB-C(and also power it).
 + If you dont wan't to place the backlight:
   - Short the pins with wires as shown on the picture(red and black lines)
   - **If you will not do this LED's will not work**
