@@ -33,7 +33,7 @@ ___
 ___
 + SMD toggle switch
 #### For backlight:
-  4 backlight pcb's 
-  6 WS2812B-V5W
-  6 100nf capacitor 
-  6 4pin female headers
++ 4 backlight pcb's 
++ 6 WS2812B-V5W
++ 6 100nf capacitor 
++ 6 4pin female headers
