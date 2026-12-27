@@ -32,3 +32,8 @@ ___
 + 0 ohm resistor SMD0805(if you don't have switch)
 ___
 + SMD toggle switch
+#### For backlight:
+  4 backlight pcb's 
+  6 WS2812B-V5W
+  6 100nf capacitor 
+  6 4pin female headers
