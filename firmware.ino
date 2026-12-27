@@ -1,5 +1,6 @@
 #include <WiFi.h>
 #include <WebServer.h>
+#include <DNSServer.h>
 #include <ESPmDNS.h>
 #include <Preferences.h>
 #include <esp_wifi.h>
@@ -18,8 +19,17 @@
 
 // ================ WI-FI / NTP / WEB ================
 
-const char* ssid     = "your SSID";
-const char* password = "your password";
+// Optional defaults. Wi-Fi and UTC offset are normally set on the web page and kept in flash;
+// saved values take priority over these.
+const char* ssid     = "";
+const char* password = "";
+const int8_t  DEFAULT_UTC_QUARTERS = 1 * 4;  // UTC offset in 15-minute steps: +1 h = 4, -5 h = -20
+const uint8_t DEFAULT_EU_DST       = 1;      // 1 = +1 h automatically in summer (European dates)
+
+// Setup access point: started when there is no saved network or it cannot be reached.
+const char* AP_SSID = "IN12-Clock";
+const char* AP_PASS = "in12clock";       // at least 8 characters, empty = open network
+const IPAddress AP_IP(10, 12, 12, 1);    // http://10.12.12.1
 
 const char* HOSTNAME = "in12-clock";     // http://in12-clock.local
 const char* WEB_USER = "admin";
@@ -27,11 +37,19 @@ const char* WEB_PASS = "";               // empty = no authentication
 
 const char* ntpServer1 = "pool.ntp.org";
 const char* ntpServer2 = "time.nist.gov";
-const char* time_zone  = "CET-1CEST,M3.5.0,M10.5.0/3";
+const char* ntpServer3 = "162.159.200.1";  // time.cloudflare.com by IP: works even if DNS does not
+
+// Used in addition to the DNS server given by the router
+const IPAddress DNS_BACKUP(1, 1, 1, 1);
+const IPAddress DNS_FALLBACK(8, 8, 8, 8);
 
 const uint32_t SYNC_INTERVAL_MS = 600000;  // SNTP every 10 minutes
 const uint32_t SYNC_WATCHDOG_MS = SYNC_INTERVAL_MS * 3;
 const uint32_t WIFI_RETRY_MS    = 15000;
+const uint32_t WIFI_RETRY_AP_MS = 30000;         // setup AP is up: connecting disturbs it, retry less often
+const uint32_t WIFI_RETRY_AP_BUSY_MS = 120000;   // someone is connected to the setup AP
+const uint32_t AP_START_MS      = 60000;         // offline for this long: start the setup AP
+const uint32_t AP_LINGER_MS     = 60000;         // keep the AP after connecting so the page can show the result
 
 #define PERSIST_SETTINGS 1                 // 0 = never write to flash
 const uint32_t SAVE_DELAY_MS = 10000;
@@ -72,6 +90,26 @@ bool wsBlackoutSent = false;
 #define WIFI_STATUS_LED_PIN 8
 #define WIFI_STATUS_LED_ACTIVE_LOW 1
 uint32_t lastWifiBeginMs = 0;
+
+// Active network. Written by loop() only, under cfgMux.
+char wifiSsid[33] = "";
+char wifiPass[65] = "";
+
+// New network from the web page, handed over to loop()
+char newSsid[33] = "";
+char newPass[65] = "";
+volatile bool     newWifiPending = false;
+volatile uint32_t newWifiMs = 0;
+
+// The web task moves IDLE/DONE -> REQUESTED, loop() moves REQUESTED -> RUNNING -> DONE.
+// Scan results are read by the web task only while DONE.
+enum { SCAN_IDLE = 0, SCAN_REQUESTED, SCAN_RUNNING, SCAN_DONE };
+volatile uint8_t scanState = SCAN_IDLE;
+
+DNSServer dnsServer;                     // captive portal of the setup AP
+volatile bool apActive = false;
+uint32_t offlineSinceMs = 0;
+uint32_t onlineSinceMs = 0;
 
 // ================ LEDS (MOSFET, GPIO1) ================
 
@@ -200,9 +238,13 @@ struct Settings {
   uint8_t nightMode;    // 0 = off, 1 = on
   uint8_t nightStart;   // start hour (0..23)
   uint8_t nightEnd;     // end hour (0..23)
+  // Time zone
+  int8_t  utcQuarters;  // UTC offset in 15-minute steps (-48..56)
+  uint8_t euDst;        // 1 = automatic European summer time
 };
 
-Settings cfg = { WM_STATIC, 255, 140, 40, 80, 5, LM_BREATH, 100, 4, 1, 23, 6 };
+Settings cfg = { WM_STATIC, 255, 140, 40, 80, 5, LM_BREATH, 100, 4, 1, 23, 6,
+                 DEFAULT_UTC_QUARTERS, DEFAULT_EU_DST };
 portMUX_TYPE cfgMux = portMUX_INITIALIZER_UNLOCKED;
 
 volatile bool     wsDirty = true;
@@ -234,6 +276,9 @@ static void sanitize(Settings& s) {
   s.nightMode  = clampU8(s.nightMode, 0, 1);
   s.nightStart = clampU8(s.nightStart, 0, 23);
   s.nightEnd   = clampU8(s.nightEnd, 0, 23);
+  if (s.utcQuarters < -48) s.utcQuarters = -48;
+  if (s.utcQuarters >  56) s.utcQuarters =  56;
+  s.euDst      = clampU8(s.euDst, 0, 1);
 }
 
 // Is it night now? (based on the displayed clock time)
@@ -461,6 +506,19 @@ bool applyNtpSync(int64_t trueUs, int64_t monoUs) {
   return true;
 }
 
+// European summer time: last Sunday of March to last Sunday of October, both at 01:00 UTC.
+static bool isEuSummer(time_t utc) {
+  struct tm t;
+  if (gmtime_r(&utc, &t) == nullptr) return false;
+  if (t.tm_mon < 2 || t.tm_mon > 9) return false;
+  if (t.tm_mon > 2 && t.tm_mon < 9) return true;
+
+  const int wday31 = (t.tm_wday + 31 - t.tm_mday) % 7;   // March and October both have 31 days
+  const int lastSunday = 31 - wday31;
+  const bool after = t.tm_mday > lastSunday || (t.tm_mday == lastSunday && t.tm_hour >= 1);
+  return (t.tm_mon == 2) ? after : !after;
+}
+
 // Returns true only when the second has changed.
 bool updateClock() {
   if (!timeValid) return false;
@@ -475,9 +533,13 @@ bool updateClock() {
 
   if (sec64 == lastClockSec) return false;
 
+  const Settings c = snapshotCfg();
   time_t sec = (time_t)sec64;
+  if (c.euDst && isEuSummer(sec)) sec += 3600;
+  sec += (int32_t)c.utcQuarters * 900;
+
   struct tm timeinfo;
-  if (localtime_r(&sec, &timeinfo) == nullptr) return false;
+  if (gmtime_r(&sec, &timeinfo) == nullptr) return false;
 
   lastClockSec = sec64;
   hours = timeinfo.tm_hour;
@@ -510,6 +572,51 @@ void onWiFiEvent(WiFiEvent_t event) {
   if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) gotIpFlag = true;
 }
 
+static void beginSta() {
+  lastWifiBeginMs = millis();
+  if (!wifiSsid[0]) return;
+  WiFi.begin(wifiSsid, wifiPass[0] ? wifiPass : nullptr);
+}
+
+static void startAp() {
+  WiFi.setAutoReconnect(false);          // endless reconnects would make the AP unusable
+  WiFi.mode(WIFI_AP_STA);
+  const bool ok = WiFi.softAPConfig(AP_IP, AP_IP, IPAddress(255, 255, 255, 0), IPAddress(10, 12, 12, 2), AP_IP) &&
+                  WiFi.softAP(AP_SSID, AP_PASS[0] ? AP_PASS : nullptr);
+  esp_wifi_set_max_tx_power(WIFI_POWER_8_5dBm);
+  dnsServer.start(53, "*", AP_IP);       // every name leads to the setup page
+  apActive = true;
+  logMsg("Setup AP \"%s\" %s: http://%s/\n", AP_SSID, ok ? "started" : "FAILED", AP_IP.toString().c_str());
+}
+
+static void stopAp() {
+  apActive = false;
+  dnsServer.stop();
+  WiFi.softAPdisconnect(true);
+  WiFi.setAutoReconnect(true);
+  logMsg("Setup AP stopped.\n");
+}
+
+// The router's DNS stays first; public servers are added behind it.
+static void addBackupDns() {
+  logMsg("DNS from router: %s\n", WiFi.dnsIP(0).toString().c_str());
+  esp_netif_t* nif = WiFi.STA.netif();
+  if (!nif) return;
+
+  esp_netif_dns_info_t d = {};
+  d.ip.type = ESP_IPADDR_TYPE_V4;
+  if ((uint32_t)WiFi.dnsIP(0) == 0) {
+    d.ip.u_addr.ip4.addr = (uint32_t)DNS_BACKUP;
+    esp_netif_set_dns_info(nif, ESP_NETIF_DNS_MAIN, &d);
+  }
+  if ((uint32_t)WiFi.dnsIP(1) == 0) {
+    d.ip.u_addr.ip4.addr = (uint32_t)DNS_BACKUP;
+    esp_netif_set_dns_info(nif, ESP_NETIF_DNS_BACKUP, &d);
+  }
+  d.ip.u_addr.ip4.addr = (uint32_t)DNS_FALLBACK;
+  esp_netif_set_dns_info(nif, ESP_NETIF_DNS_FALLBACK, &d);
+}
+
 void startWiFi() {
   pinMode(WIFI_STATUS_LED_PIN, OUTPUT);
   setWifiStatusLed(true);
@@ -521,29 +628,70 @@ void startWiFi() {
   WiFi.setAutoReconnect(true);
   WiFi.setScanMethod(WIFI_FAST_SCAN);
   WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+  WiFi.setMinSecurity(WIFI_AUTH_WPA_PSK);  // also allow old WPA routers (default is WPA2+)
 #if WIFI_NO_SLEEP
   WiFi.setSleep(false);
 #endif
-  WiFi.begin(ssid, password);
+  beginSta();
   esp_wifi_set_max_tx_power(WIFI_POWER_8_5dBm);
-  lastWifiBeginMs = millis();
+  offlineSinceMs = millis();
 }
 
 static void startSntp() {
-  configTzTime(time_zone, ntpServer1, ntpServer2);
+  // The system clock stays in UTC, the offset is applied in updateClock()
+  configTime(0, 0, ntpServer1, ntpServer2, ntpServer3);
   sntp_set_sync_interval(SYNC_INTERVAL_MS);
 }
 
+static void serviceScan() {
+  if (scanState == SCAN_REQUESTED) {
+    // Scanning is refused while a connection attempt is in progress
+    if (WiFi.status() != WL_CONNECTED) {
+      WiFi.disconnect(false, false);
+      delay(100);
+    }
+    WiFi.scanNetworks(true);
+    scanState = SCAN_RUNNING;
+  } else if (scanState == SCAN_RUNNING && WiFi.scanComplete() != WIFI_SCAN_RUNNING) {
+    scanState = SCAN_DONE;
+    lastWifiBeginMs = millis();
+  }
+}
+
+static void applyNewWifi() {
+  portENTER_CRITICAL(&cfgMux);
+  memcpy(wifiSsid, newSsid, sizeof(wifiSsid));
+  memcpy(wifiPass, newPass, sizeof(wifiPass));
+  newWifiPending = false;
+  portEXIT_CRITICAL(&cfgMux);
+
+  saveWifi();
+  logMsg("Connecting to \"%s\"\n", wifiSsid);
+  WiFi.disconnect(false, false);
+  delay(100);
+  beginSta();
+}
+
 void serviceNet(uint32_t now) {
+  serviceScan();
+
+  // Short delay so the web page receives its reply before the link drops
+  if (newWifiPending && scanState != SCAN_RUNNING && (uint32_t)(now - newWifiMs) >= 500) {
+    applyNewWifi();
+    now = millis();
+  }
+
   if (gotIpFlag) {
     gotIpFlag = false;
     wifiLightingReady = true;
     wsBlackoutSent = false;
     wsDirty = true;
+    onlineSinceMs = now;
     setWifiStatusLed(false);
+    addBackupDns();
     logMsg("Wi-Fi connected: backlight enabled.\n");
 
-    if (!sntpStarted) {
+    if (!sntpStarted || !timeValid) {
       sntpStarted = true;
       lastWatchdogMs = now;
       startSntp();
@@ -561,6 +709,7 @@ void serviceNet(uint32_t now) {
   if (!connected && wifiLightingReady) {
     wifiLightingReady = false;
     wsBlackoutSent = false;
+    offlineSinceMs = now;
     setWifiStatusLed(true);
     logMsg("Wi-Fi lost: backlight off until reconnected.\n");
   }
@@ -587,10 +736,20 @@ void serviceNet(uint32_t now) {
     startSntp();
   }
 
-  if (!connected && (uint32_t)(now - lastWifiBeginMs) >= WIFI_RETRY_MS) {
-    lastWifiBeginMs = now;
+  if (connected) {
+    if (apActive && wifiLightingReady && (uint32_t)(now - onlineSinceMs) >= AP_LINGER_MS) stopAp();
+    return;
+  }
+
+  if (!apActive && (!wifiSsid[0] || (uint32_t)(now - offlineSinceMs) >= AP_START_MS)) startAp();
+
+  if (scanState == SCAN_REQUESTED || scanState == SCAN_RUNNING) return;
+
+  uint32_t retry = WIFI_RETRY_MS;
+  if (apActive) retry = WiFi.softAPgetStationNum() > 0 ? WIFI_RETRY_AP_BUSY_MS : WIFI_RETRY_AP_MS;
+  if (wifiSsid[0] && (uint32_t)(now - lastWifiBeginMs) >= retry) {
     WiFi.disconnect(false, false);
-    WiFi.begin(ssid, password);
+    beginSta();
   }
 }
 
@@ -738,6 +897,14 @@ void loadSettings() {
   } else if (len == offsetof(Settings, nightMode)) {
     // old format without night mode: night fields keep their defaults
     prefs.getBytes("cfg", &cfg, len);
+  } else if (len == offsetof(Settings, utcQuarters)) {
+    // old format without the time zone: it keeps its default
+    prefs.getBytes("cfg", &cfg, len);
+  }
+  if (prefs.isKey("wssid")) {
+    wifiPass[0] = 0;
+    prefs.getString("wssid", wifiSsid, sizeof(wifiSsid));
+    if (prefs.isKey("wpass")) prefs.getString("wpass", wifiPass, sizeof(wifiPass));
   }
   if (prefs.isKey("ppb")) {
     int32_t p = prefs.getInt("ppb", 0);
@@ -751,6 +918,15 @@ void loadSettings() {
   prefs.end();
   sanitize(cfg);
   savedCfg = cfg;
+}
+
+void saveWifi() {
+  displayPause();
+  prefs.begin("in12", false);
+  prefs.putString("wssid", wifiSsid);
+  prefs.putString("wpass", wifiPass);
+  prefs.end();
+  displayResume();
 }
 
 void serviceSave(uint32_t now) {
@@ -785,6 +961,7 @@ void serviceSave(uint32_t now) {
 }
 #else
 void loadSettings() { sanitize(cfg); }
+void saveWifi() {}
 void serviceSave(uint32_t) { rateSaveNeeded = false; }
 #endif
 
@@ -806,9 +983,26 @@ input[type=color]{width:100%;height:44px;border:0;background:none;padding:0}
 .seg button{flex:1;padding:11px 4px;border:0;border-radius:8px;background:#333;color:#eee;font-size:.9em}
 .seg button.on{background:#ff9800;color:#000}
 #st{font-size:.85em;color:#aaa;padding:10px 14px;line-height:1.5}
+input[type=text],input[type=password],select{width:100%;box-sizing:border-box;padding:11px;border:0;border-radius:8px;background:#333;color:#eee;font-size:1em}
+#tzv{flex:1.6;text-align:center;align-self:center;font-size:1.1em}
 .hint{font-size:.8em;color:#777;margin-top:10px}
 </style></head><body>
 <h1>IN-12 Clock</h1>
+
+<h2>Wi-Fi</h2><div class="card">
+<div class="hint" id="wst">…</div>
+<label>Networks nearby</label><select id="nets"><option value="">Press "Scan"</option></select>
+<label>Network name</label><input type="text" id="ssid" maxlength="32" autocapitalize="off" autocorrect="off">
+<label>Password (empty for an open network)</label><input type="password" id="pass" maxlength="64">
+<div class="seg"><button id="scan">Scan</button><button id="conn">Connect</button></div>
+<div class="hint" id="wmsg">2.4 GHz networks only.</div>
+</div>
+
+<h2>Time zone</h2><div class="card">
+<div class="seg"><button id="tzm4">−1 h</button><button id="tzm1">−15 m</button><span id="tzv">UTC</span><button id="tzp1">+15 m</button><button id="tzp4">+1 h</button></div>
+<label>Automatic summer time (Europe)</label><div class="seg" id="ds"></div>
+<div class="hint">Set the winter (standard) offset. With automatic summer time on, one hour is added from the end of March to the end of October.</div>
+</div>
 
 <h2>WS2812 backlight</h2><div class="card">
 <div class="seg" id="wm"></div>
@@ -853,6 +1047,40 @@ function hh(v){return String(v).padStart(2,'0')+':00';}
 seg('wm',['Off','Color','Rainbow','Breathing'],'wm');
 seg('lm',['Off','On','Breathing'],'lm');
 seg('nm',['Off','On'],'nm');
+seg('ds',['Off','On'],'ds');
+let tz=0;
+function showTz(){
+  const a=Math.abs(tz),m=a%4*15;
+  $('tzv').textContent='UTC'+(tz?(tz<0?'−':'+')+Math.floor(a/4)+(m?':'+m:''):'');
+}
+[['tzm4',-4],['tzm1',-1],['tzp1',1],['tzp4',4]].forEach(([id,d])=>{
+  $(id).onclick=()=>{tz=Math.max(-48,Math.min(56,tz+d));showTz();send({tz:tz});};
+});
+$('nets').onchange=e=>{if(e.target.value){$('ssid').value=e.target.value;$('pass').value='';$('pass').focus();}};
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+$('scan').onclick=async()=>{
+  $('scan').disabled=true;$('wmsg').textContent='Scanning…';
+  let n=null;
+  for(let i=0;i<20&&!n;i++){
+    try{const j=await(await fetch('/api/scan'+(i?'':'?start=1'))).json();if(j.done)n=j.nets;}catch(e){}
+    if(!n)await wait(1000);
+  }
+  $('scan').disabled=false;
+  if(!n){$('wmsg').textContent='Scan failed, try again.';return;}
+  const best={};
+  n.forEach(x=>{if(x.s&&(!best[x.s]||x.r>best[x.s].r))best[x.s]=x;});
+  const l=Object.values(best).sort((a,b)=>b.r-a.r),d=$('nets');
+  d.textContent='';
+  d.add(new Option(l.length?'Choose a network':'Nothing found',''));
+  l.forEach(x=>d.add(new Option(x.s+' ('+x.r+' dBm'+(x.o?', open':'')+')',x.s)));
+  $('wmsg').textContent='Networks found: '+l.length;
+};
+$('conn').onclick=async()=>{
+  try{
+    const r=await fetch('/api/wifi',{method:'POST',body:new URLSearchParams({ssid:$('ssid').value,pass:$('pass').value})});
+    $('wmsg').textContent=r.ok?'Saved, connecting. If it fails, the "IN12-Clock" network appears in about a minute.':await r.text();
+  }catch(e){$('wmsg').textContent='No reply from the clock, try again.';}
+};
 $('col').oninput=e=>send({c:e.target.value.slice(1)});
 [['wb','wb'],['ws','ws'],['lb','lb'],['ls','ls']].forEach(([id,k])=>{
   $(id).oninput=e=>send({[k]:e.target.value});
@@ -860,7 +1088,8 @@ $('col').oninput=e=>send({c:e.target.value.slice(1)});
 $('n1').oninput=e=>{$('n1v').textContent=hh(e.target.value);send({n1:e.target.value});};
 $('n2').oninput=e=>{$('n2v').textContent=hh(e.target.value);send({n2:e.target.value});};
 fetch('/api/get').then(r=>r.json()).then(s=>{
-  mark('wm',s.wm);mark('lm',s.lm);mark('nm',s.nm);
+  mark('wm',s.wm);mark('lm',s.lm);mark('nm',s.nm);mark('ds',s.ds);
+  tz=s.tz;showTz();
   $('col').value='#'+s.c;
   $('wb').value=s.wb;$('ws').value=s.ws;$('lb').value=s.lb;$('ls').value=s.ls;
   $('n1').value=s.n1;$('n2').value=s.n2;
@@ -868,6 +1097,8 @@ fetch('/api/get').then(r=>r.json()).then(s=>{
 });
 function st(){
   fetch('/api/status').then(r=>r.json()).then(s=>{
+    $('wst').textContent=s.ip?'Connected to '+s.ssid+', address '+s.ip:
+      s.ssid?'Not connected to '+s.ssid:'No network configured';
     $('st').innerHTML='Time: '+s.t+'<br>'+
       (s.age<0?'Not synchronized yet':'Last sync: '+s.age+' s ago')+
       '<br>Last correction: '+(s.err/1000).toFixed(1)+' ms'+
@@ -894,14 +1125,15 @@ static bool argU8(const char* name, uint8_t lo, uint8_t hi, uint8_t& dst) {
 }
 
 static void sendState() {
-  char buf[200];
+  char buf[256];
   Settings c = snapshotCfg();
   snprintf(buf, sizeof(buf),
            "{\"wm\":%u,\"c\":\"%02x%02x%02x\",\"wb\":%u,\"ws\":%u,\"lm\":%u,\"lb\":%u,\"ls\":%u,"
-           "\"nm\":%u,\"n1\":%u,\"n2\":%u}",
+           "\"nm\":%u,\"n1\":%u,\"n2\":%u,\"tz\":%d,\"ds\":%u}",
            c.wsMode, c.r, c.g, c.b, c.wsBright, c.wsSpeed,
            c.ledMode, c.ledBright, c.ledSpeed,
-           c.nightMode, c.nightStart, c.nightEnd);
+           c.nightMode, c.nightStart, c.nightEnd,
+           c.utcQuarters, c.euDst);
   server.send(200, "application/json", buf);
 }
 
@@ -915,16 +1147,97 @@ void handleGet() {
   sendState();
 }
 
+// Network names may contain anything, including quotes
+static String jsonEscape(const char* s) {
+  String o;
+  for (; *s; s++) {
+    const uint8_t ch = (uint8_t)*s;
+    if (ch == '"' || ch == '\\') {
+      o += '\\';
+      o += (char)ch;
+    } else if (ch < 0x20) {
+      char u[8];
+      snprintf(u, sizeof(u), "\\u%04x", ch);
+      o += u;
+    } else {
+      o += (char)ch;
+    }
+  }
+  return o;
+}
+
+void handleScan() {
+  if (!checkAuth()) return;
+  if (server.hasArg("start") && (scanState == SCAN_IDLE || scanState == SCAN_DONE)) {
+    scanState = SCAN_REQUESTED;
+  }
+  if (scanState != SCAN_DONE) {
+    server.send(200, "application/json", "{\"done\":false}");
+    return;
+  }
+
+  String o = "{\"done\":true,\"nets\":[";
+  const int n = WiFi.scanComplete();
+  for (int i = 0; i < n; i++) {
+    if (i) o += ',';
+    o += "{\"s\":\"" + jsonEscape(WiFi.SSID(i).c_str()) + "\",\"r\":" + String((int)WiFi.RSSI(i)) +
+         ",\"o\":" + (WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "1" : "0") + "}";
+  }
+  o += "]}";
+  server.send(200, "application/json", o);
+}
+
+void handleWifi() {
+  if (!checkAuth()) return;
+  const String s = server.arg("ssid");
+  const String p = server.arg("pass");
+  if (s.length() < 1 || s.length() > 32) {
+    server.send(400, "text/plain", "Network name must be 1 to 32 bytes long.");
+    return;
+  }
+  if (p.length() != 0 && (p.length() < 8 || p.length() > 64)) {
+    server.send(400, "text/plain", "Password must be at least 8 characters long.");
+    return;
+  }
+
+  portENTER_CRITICAL(&cfgMux);
+  strlcpy(newSsid, s.c_str(), sizeof(newSsid));
+  strlcpy(newPass, p.c_str(), sizeof(newPass));
+  newWifiMs = millis();
+  newWifiPending = true;
+  portEXIT_CRITICAL(&cfgMux);
+  server.send(200, "text/plain", "OK");
+}
+
+// Phones probe a known URL after joining a network: send them to the setup page.
+void handleNotFound() {
+  if (apActive) {
+    server.sendHeader("Location", "http://" + AP_IP.toString() + "/");
+    server.send(302, "text/plain", "");
+    return;
+  }
+  server.send(404, "text/plain", "404");
+}
+
 void handleStatus() {
   if (!checkAuth()) return;
   char buf[128];
+  char name[33];
+  portENTER_CRITICAL(&cfgMux);
+  memcpy(name, wifiSsid, sizeof(name));
+  portEXIT_CRITICAL(&cfgMux);
+
   uint32_t last = statLastSyncMs;
   long age = last ? (long)((uint32_t)(millis() - last) / 1000UL) : -1;
   snprintf(buf, sizeof(buf),
-           "{\"t\":\"%02u:%02u:%02u\",\"age\":%ld,\"err\":%ld,\"ppb\":%ld}",
+           "{\"t\":\"%02u:%02u:%02u\",\"age\":%ld,\"err\":%ld,\"ppb\":%ld",
            hours, minutes, seconds, age,
            (long)statLastErrUs, (long)statRatePpb);
-  server.send(200, "application/json", buf);
+  String o = buf;
+  o += ",\"ssid\":\"" + jsonEscape(name) + "\",\"ip\":\"";
+  if (WiFi.status() == WL_CONNECTED) o += WiFi.localIP().toString();
+  o += "\"}";
+  server.send(200, "application/json", o);
 }
 
 void handleSet() {
@@ -942,6 +1255,13 @@ void handleSet() {
   changed |= argU8("nm", 0, 1, n.nightMode);
   changed |= argU8("n1", 0, 23, n.nightStart);
   changed |= argU8("n2", 0, 23, n.nightEnd);
+
+  changed |= argU8("ds", 0, 1, n.euDst);
+
+  if (server.hasArg("tz")) {
+    n.utcQuarters = (int8_t)constrain(server.arg("tz").toInt(), -48L, 56L);
+    changed = true;
+  }
 
   if (server.hasArg("c")) {
     String s = server.arg("c");
@@ -1003,9 +1323,6 @@ void setup() {
 #warning "Enable USB CDC On Boot: UART0 uses GPIO20/21, which are taken by the 74HC595!"
 #endif
 
-  setenv("TZ", time_zone, 1);
-  tzset();
-
   pinMode(SHCP_PIN, OUTPUT);
   pinMode(STCP_PIN, OUTPUT);
   pinMode(DS_PIN, OUTPUT);
@@ -1036,6 +1353,8 @@ void setup() {
     gammaLut[i] = (uint8_t)(powf(i / 255.0f, 2.2f) * 255.0f + 0.5f);
   }
 
+  strlcpy(wifiSsid, ssid, sizeof(wifiSsid));
+  strlcpy(wifiPass, password, sizeof(wifiPass));
   loadSettings();
   updateDisplayFrame();
   frameLatched = framePending;
@@ -1053,7 +1372,9 @@ void setup() {
   server.on("/api/get", HTTP_GET, handleGet);
   server.on("/api/set", HTTP_GET, handleSet);
   server.on("/api/status", HTTP_GET, handleStatus);
-  server.onNotFound([]() { server.send(404, "text/plain", "404"); });
+  server.on("/api/scan", HTTP_GET, handleScan);
+  server.on("/api/wifi", HTTP_POST, handleWifi);
+  server.onNotFound(handleNotFound);
   server.begin();
   xTaskCreate(webTask, "web", 8192, nullptr, 1, nullptr);
 
