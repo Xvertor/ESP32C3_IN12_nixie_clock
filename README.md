@@ -27,8 +27,9 @@ ___
 + 19 10kohm resistor SMD 0805
 + 6 1Mohm resistor SMD 0805
 + 5 1kohm resistor SMD 0805
-+ 2 100 ohm resistor SMD0805
++ 2 100 ohm resistor SMD 0805
 + 470 ohm resistor SMD 0805
++ 470 kohm trimmer resistor 
 + 0 ohm resistor SMD0805(if you don't have switch)
 ___
 + SMD toggle switch
@@ -40,5 +41,7 @@ ___
 + 6 4pin female headers
 ___
 ### Assembly guide:
-#### Install all the SMD parts first, then THT parts, after this solder on the backlight pcbs 
+#### Solder all the SMD parts first, then THT parts, at this point I recommend to check the 180V step-up convertoer, and adjust the voltage with R6. After this solder the backlight pcbs(follow the orientation left-right), at the end solder the nixie tubes. When you finished it you can flash it via USB-C(and also power it).
++ If you dont wan't to place the backlight:
+|[
 
