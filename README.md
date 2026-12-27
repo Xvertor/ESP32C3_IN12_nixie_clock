@@ -43,5 +43,6 @@ ___
 ### Assembly guide:
 #### Solder all the SMD parts first, then THT parts, at this point I recommend to check the 180V step-up convertoer, and adjust the voltage with R6. After this solder the backlight pcbs(follow the orientation left-right), at the end solder the nixie tubes. When you finished it you can flash it via USB-C(and also power it).
 + If you dont wan't to place the backlight:
-|[Image alt](https://github.com/Xvertor/ESP32C3_IN12_nixie_clock/blob/bb45262af68c21f0a738d13ef159ad35adcbfd91/without%20backlight.jpg)
-
+  - Short the pins with wires as shown on the picture(red and black lines)
+  - **If you will not do this LED's will not work**
+<img src="https://github.com/Xvertor/ESP32C3_IN12_nixie_clock/blob/3f3702422fc9f68b37886370f9630eff4a192642/withoutbacklight.jpg" alt="Описание" width="400">
